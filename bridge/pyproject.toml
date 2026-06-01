@@ -1,0 +1,16 @@
+[project]
+name = "rlcd-bridge"
+version = "0.1.0"
+description = "Bridge daemon that exposes BTC and Shanghai index market data as HTTP JSON for the RLCD device."
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn>=0.27",
+    "pydantic>=2.6",
+]
+
+[project.scripts]
+rlcd-market-bridge = "bridge:main"
+
+[tool.uv]
+package = false
