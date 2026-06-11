@@ -1,3 +1,5 @@
+import { mqttPublish } from "./mqtt.js";
+
 const DEFAULTS = {
   BTC_SOURCE: "binance",
   BTC_SYMBOL: "BTCUSDT",
@@ -6,6 +8,15 @@ const DEFAULTS = {
   WEATHER_LON: "121.4737",
   WEATHER_CITY: "SHANGHAI",
   CACHE_TTL_SEC: "30",
+  MQTT_TOPIC: "rlcd/market/report",
+  MQTT_PORT: "443",
+};
+
+const PLACEHOLDER_QUOTES = {
+  eth: quote("ETHUSDT", "Ethereum", 0, "USDT", "unavailable"),
+  csi2000: quote("932000", "CSI 2000", 0, "CNY", "unavailable"),
+  sp500: quote("^GSPC", "S&P 500", 0, "USD", "unavailable"),
+  ndx: quote("^NDX", "NDX 100", 0, "USD", "unavailable"),
 };
 
 export default {
@@ -13,17 +24,31 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === "/healthz") {
-      return json({ ok: true, runtime: "cloudflare-workers" });
+      return json({
+        ok: true,
+        runtime: "cloudflare-workers",
+        mqtt: Boolean(env.MQTT_HOST && env.MQTT_USER && env.MQTT_PASS),
+      });
+    }
+
+    if (url.pathname === "/api/publish" && request.method === "POST") {
+      const err = checkAuth(request, env);
+      if (err) return err;
+      try {
+        const report = await buildFullReport(env, "mqtt-publisher");
+        const result = await publishToMqtt(env, report);
+        return json({ ...result, stale: report.stale || false });
+      } catch (error) {
+        return json({ error: `${error.name || "Error"}: ${error.message || error}` }, 503);
+      }
     }
 
     if (url.pathname !== "/api/market") {
       return json({ error: "not found" }, 404);
     }
 
-    const token = env.MARKET_AUTH_TOKEN || "";
-    if (token && request.headers.get("X-RLCD-Token") !== token) {
-      return json({ error: "invalid or missing token" }, 401);
-    }
+    const err = checkAuth(request, env);
+    if (err) return err;
 
     if (url.searchParams.get("mock") === "1") {
       return json(mockReport());
@@ -36,7 +61,7 @@ export default {
     if (cached) return cached;
 
     try {
-      const report = await buildReport(env);
+      const report = await buildFullReport(env, "cloudflare-worker");
       const response = json(report, 200, {
         "Cache-Control": `public, max-age=${ttl}`,
       });
@@ -46,57 +71,152 @@ export default {
       return json({ error: `${error.name || "Error"}: ${error.message || error}` }, 503);
     }
   },
+
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(
+      (async () => {
+        try {
+          const report = await buildFullReport(env, "mqtt-publisher");
+          const result = await publishToMqtt(env, report);
+          console.log(`cron ${event.cron} publish ${JSON.stringify(result)}`);
+        } catch (error) {
+          console.error(`cron ${event.cron} failed: ${error.message || error}`);
+          throw error;
+        }
+      })(),
+    );
+  },
 };
 
-async function buildReport(env) {
-  const [btc, shanghai, weather] = await Promise.all([
+function checkAuth(request, env) {
+  const token = env.MARKET_AUTH_TOKEN || "";
+  if (token && request.headers.get("X-RLCD-Token") !== token) {
+    return json({ error: "invalid or missing token" }, 401);
+  }
+  return null;
+}
+
+function quote(symbol, name, price, currency, source, marketOpen = true) {
+  return { symbol, name, price, currency, source, market_open: marketOpen };
+}
+
+async function buildFullReport(env, source) {
+  const failed = [];
+  const out = {};
+  const weatherFallback = {
+    temp_c: null,
+    code: null,
+    condition: "N/A",
+    icon: "",
+    city: env.RLCD_WEATHER_CITY || DEFAULTS.WEATHER_CITY,
+  };
+
+  const results = await Promise.allSettled([
     fetchBtc(env),
     fetchShanghai(env),
+    fetchEth(),
+    fetchCsi2000(),
+    fetchSp500(),
+    fetchNdx(),
     fetchWeather(env),
   ]);
-  return {
+  const keys = ["btc", "shanghai", "eth", "csi2000", "sp500", "ndx", "weather"];
+  const fallbacks = {
+    eth: PLACEHOLDER_QUOTES.eth,
+    csi2000: PLACEHOLDER_QUOTES.csi2000,
+    sp500: PLACEHOLDER_QUOTES.sp500,
+    ndx: PLACEHOLDER_QUOTES.ndx,
+    weather: weatherFallback,
+  };
+
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const result = results[i];
+    if (result.status === "fulfilled") {
+      out[key] = result.value;
+      continue;
+    }
+    failed.push(key);
+    console.warn(`fetch ${key} failed: ${result.reason?.message || result.reason}`);
+    if (key === "btc" || key === "shanghai") {
+      throw new Error(`${key}: ${result.reason?.message || result.reason}`);
+    }
+    out[key] = fallbacks[key];
+  }
+
+  const report = {
     updated_at: new Date().toISOString(),
-    source: "cloudflare-worker",
-    btc,
-    shanghai,
-    weather,
+    source,
+    ...out,
+  };
+  if (failed.length) {
+    report.stale = true;
+    report.error = `partial fetch: ${failed.join(", ")}`;
+  }
+  return report;
+}
+
+async function publishToMqtt(env, report) {
+  const host = env.MQTT_HOST;
+  const user = env.MQTT_USER;
+  const pass = env.MQTT_PASS;
+  const topic = env.MQTT_TOPIC || DEFAULTS.MQTT_TOPIC;
+  const port = env.MQTT_PORT || DEFAULTS.MQTT_PORT;
+  const portNum = Number(port);
+  const tls =
+    env.MQTT_TLS === "1" ||
+    env.MQTT_TLS === "true" ||
+    portNum === 443 ||
+    portNum === 8883;
+
+  if (!host || !user || !pass) {
+    return { ok: false, skipped: true, reason: "MQTT_HOST/USER/PASS not configured" };
+  }
+
+  await mqttPublish({
+    host,
+    port,
+    user,
+    pass,
+    topic,
+    tls,
+    payload: JSON.stringify(report),
+  });
+
+  return {
+    ok: true,
+    topic,
+    btc: report.btc.price,
+    sh: report.shanghai.price,
+    stale: Boolean(report.stale),
   };
 }
 
 function mockReport() {
+  const q = (symbol, name, price, currency) => ({
+    symbol,
+    name,
+    price,
+    change: -8.84,
+    change_percent: -0.28,
+    open: price,
+    high: price * 1.01,
+    low: price * 0.99,
+    volume: 242000000.0,
+    turnover: 338000000000.0,
+    currency,
+    source: "mock",
+    market_open: true,
+  });
   return {
     updated_at: new Date().toISOString(),
     source: "mock",
-    btc: {
-      symbol: "BTCUSDT",
-      name: "Bitcoin",
-      price: 108432.5,
-      change: 1420.2,
-      change_percent: 1.33,
-      open: 107012.3,
-      high: 109210.0,
-      low: 106580.4,
-      volume: 18342.0,
-      turnover: 1985000000.0,
-      currency: "USDT",
-      source: "mock",
-      market_open: true,
-    },
-    shanghai: {
-      symbol: "000001",
-      name: "SH INDEX",
-      price: 3134.26,
-      change: -8.84,
-      change_percent: -0.28,
-      open: 3140.12,
-      high: 3155.4,
-      low: 3125.02,
-      volume: 242000000.0,
-      turnover: 338000000000.0,
-      currency: "CNY",
-      source: "mock",
-      market_open: true,
-    },
+    btc: q("BTCUSDT", "Bitcoin", 108432.5, "USDT"),
+    eth: q("ETHUSDT", "Ethereum", 3456.78, "USDT"),
+    shanghai: q("000001", "SH INDEX", 3134.26, "CNY"),
+    csi2000: q("932000", "CSI 2000", 2100.5, "CNY"),
+    sp500: q("^GSPC", "S&P 500", 5200.1, "USD"),
+    ndx: q("^NDX", "NDX 100", 18500.2, "USD"),
     weather: {
       temp_c: 26.3,
       code: 2,
@@ -263,9 +383,121 @@ async function fetchWeather(env) {
   };
 }
 
-async function getJson(url) {
+async function fetchEth() {
+  try {
+    return await fetchEthBinance();
+  } catch (_) {
+    return await fetchEthOkx();
+  }
+}
+
+async function fetchEthBinance() {
+  const symbol = "ETHUSDT";
+  const url = `https://data-api.binance.vision/api/v3/ticker/24hr?symbol=${symbol}`;
+  const d = await getJson(url);
+  return {
+    symbol,
+    name: "Ethereum",
+    price: Number(d.lastPrice),
+    change: Number(d.priceChange),
+    change_percent: Number(d.priceChangePercent),
+    open: Number(d.openPrice),
+    high: Number(d.highPrice),
+    low: Number(d.lowPrice),
+    volume: Number(d.volume),
+    turnover: Number(d.quoteVolume || 0),
+    currency: "USDT",
+    source: "binance",
+    market_open: true,
+  };
+}
+
+async function fetchEthOkx() {
+  const url = "https://www.okx.com/api/v5/market/ticker?instId=ETH-USDT";
+  const d = await getJson(url);
+  const row = d.data[0];
+  const last = Number(row.last);
+  const open = Number(row.open24h);
+  const change = last - open;
+  return {
+    symbol: "ETH-USDT",
+    name: "Ethereum",
+    price: last,
+    change,
+    change_percent: open ? (change / open) * 100 : 0,
+    open,
+    high: Number(row.high24h),
+    low: Number(row.low24h),
+    volume: Number(row.vol24h),
+    turnover: Number(row.volCcy24h || 0),
+    currency: "USDT",
+    source: "okx",
+    market_open: true,
+  };
+}
+
+async function fetchCsi2000() {
+  const url =
+    "https://push2.eastmoney.com/api/qt/ulist.np/get" +
+    "?fltt=2&invt=2&secids=2.932000&fields=f2,f3,f4,f12,f14,f15,f16,f17,f18";
+  const d = await getJson(url);
+  const row = d.data.diff[0];
+  return {
+    symbol: "932000",
+    name: "CSI 2000",
+    price: Number(row.f2 || 0),
+    change: asNumber(row.f4),
+    change_percent: asNumber(row.f3),
+    open: asNumber(row.f17),
+    high: asNumber(row.f15),
+    low: asNumber(row.f16),
+    currency: "CNY",
+    source: "eastmoney",
+    market_open: isCnMarketOpen(),
+  };
+}
+
+async function fetchUsQuote(symbol, name) {
+  const encoded = encodeURIComponent(symbol);
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encoded}?interval=1d&range=5d`;
+  const d = await getJson(url);
+  const result = d.chart.result[0];
+  const meta = result.meta;
+  const q = result.indicators.quote[0];
+  const price = Number(meta.regularMarketPrice || 0);
+  const prevClose = Number(meta.chartPreviousClose || 0);
+  const high = asNumber(meta.regularMarketDayHigh);
+  const low = asNumber(meta.regularMarketDayLow);
+  const openPrice = q.open?.length ? q.open[q.open.length - 1] : null;
+  const change = prevClose ? price - prevClose : null;
+  const pct = prevClose && change != null ? (change / prevClose) * 100 : null;
+  return {
+    symbol,
+    name,
+    price,
+    change,
+    change_percent: pct,
+    open: openPrice,
+    high,
+    low,
+    currency: "USD",
+    source: "yahoo",
+    market_open: isUsMarketOpen(),
+  };
+}
+
+async function fetchSp500() {
+  return fetchUsQuote("^GSPC", "S&P 500");
+}
+
+async function fetchNdx() {
+  return fetchUsQuote("^NDX", "NDX 100");
+}
+
+async function getJson(url, timeoutMs = 8000) {
   const response = await fetch(url, {
     headers: { "User-Agent": "Mozilla/5.0 rlcd-market-monitor/0.1" },
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!response.ok) throw new Error(`${url} ${response.status}`);
   return await response.json();
@@ -290,6 +522,21 @@ function isCnMarketOpen() {
   if (weekday === "Sat" || weekday === "Sun") return false;
   const minutes = Number(get("hour")) * 60 + Number(get("minute"));
   return (minutes >= 570 && minutes <= 690) || (minutes >= 780 && minutes <= 900);
+}
+
+function isUsMarketOpen() {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    weekday: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(new Date());
+  const get = (type) => parts.find((p) => p.type === type)?.value || "";
+  const weekday = get("weekday");
+  if (weekday === "Sat" || weekday === "Sun") return false;
+  const minutes = Number(get("hour")) * 60 + Number(get("minute"));
+  return minutes >= 570 && minutes <= 960;
 }
 
 function openMeteoCondition(code, cloudCover, precip) {

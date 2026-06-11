@@ -1,7 +1,7 @@
 idf_component_register(
     SRCS "ui_app.cpp" "icons.c" "font_amt14.c" "font_bal28.c"
     INCLUDE_DIRS "./"
-    REQUIRES lvgl__lvgl usage_client
+    REQUIRES lvgl__lvgl market_parse
     PRIV_REQUIRES app_bsp
 )
 

@@ -1,6 +1,6 @@
 // rlcd-dashboard top-level entry. Mirrors the vendor 09_LVGL_V9_Test
 // main.cpp structure, but UserApp_* now owns our terminal-style UI and
-// the HTTP polling task instead of the gui-guider screens.
+// the market data task (HTTP poll or MQTT subscribe).
 
 #include <stdio.h>
 #include <freertos/FreeRTOS.h>
@@ -11,7 +11,33 @@
 #include "lvgl_bsp.h"
 #include "user_app.h"
 #include "user_config.h"
+#include "lan_wake.h"
 #include "secrets.h"
+
+#ifndef RLCD_DATA_MODE
+#define RLCD_DATA_MODE "mqtt"
+#endif
+#ifndef RLCD_WAKE_DEFAULT_TARGET
+#define RLCD_WAKE_DEFAULT_TARGET ""
+#endif
+#ifndef RLCD_MQTT_URI
+#define RLCD_MQTT_URI ""
+#endif
+#ifndef RLCD_MQTT_USER
+#define RLCD_MQTT_USER ""
+#endif
+#ifndef RLCD_MQTT_PASS
+#define RLCD_MQTT_PASS ""
+#endif
+#ifndef RLCD_MQTT_TOPIC
+#define RLCD_MQTT_TOPIC "rlcd/market/report"
+#endif
+#ifndef RLCD_MQTT_WAKE_TOPIC
+#define RLCD_MQTT_WAKE_TOPIC "rlcd/wake/trigger"
+#endif
+#ifndef RLCD_MQTT_CA_CERT
+#define RLCD_MQTT_CA_CERT ""
+#endif
 
 DisplayPort RlcdPort(RLCD_MOSI_PIN, RLCD_SCK_PIN, RLCD_DC_PIN, RLCD_CS_PIN, RLCD_RST_PIN, LCD_WIDTH, LCD_HEIGHT);
 
@@ -33,7 +59,6 @@ extern "C" void app_main(void)
 {
     nvs_flash_init();
 
-    // Bring up the display + UI first so placeholders show during WiFi connect.
     RlcdPort.RLCD_Init();
     Lvgl_PortInit(LCD_WIDTH, LCD_HEIGHT, Lvgl_FlushCallback);
     if (Lvgl_lock(-1)) {
@@ -41,6 +66,22 @@ extern "C" void app_main(void)
         Lvgl_unlock();
     }
 
-    UserApp_AppInit(RLCD_WIFI_SSID, RLCD_WIFI_PASSWORD);  // wifi (blocking) + ntp + shtc3
-    UserApp_TaskInit(RLCD_BRIDGE_URL, RLCD_BRIDGE_TOKEN, RLCD_POLL_SEC);
+    UserApp_AppInit(RLCD_WIFI_SSID, RLCD_WIFI_PASSWORD);
+
+    lan_wake_set_default_target(RLCD_WAKE_DEFAULT_TARGET);
+
+    user_app_cfg_t cfg = {
+        .data_mode       = RLCD_DATA_MODE,
+        .bridge_url      = "",
+        .token           = "",
+        .host_header     = "",
+        .poll_sec        = 30,
+        .mqtt_uri        = RLCD_MQTT_URI,
+        .mqtt_user       = RLCD_MQTT_USER,
+        .mqtt_pass       = RLCD_MQTT_PASS,
+        .mqtt_topic      = RLCD_MQTT_TOPIC,
+        .mqtt_wake_topic = RLCD_MQTT_WAKE_TOPIC,
+        .mqtt_ca_cert    = RLCD_MQTT_CA_CERT,
+    };
+    UserApp_TaskInit(&cfg);
 }

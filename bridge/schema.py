@@ -34,5 +34,9 @@ class MarketReport(BaseModel):
     updated_at: datetime
     source: str = "market-bridge"
     btc: Quote
+    eth: Quote
     shanghai: Quote
+    csi2000: Quote
+    sp500: Quote
+    ndx: Quote
     weather: Optional[Weather] = None

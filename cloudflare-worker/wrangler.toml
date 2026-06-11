@@ -2,6 +2,10 @@ name = "rlcd-market-monitor"
 main = "src/worker.js"
 compatibility_date = "2026-06-01"
 
+# Cloudflare Cron 最小粒度 1 分钟（原 Python publisher 为 30s）
+[triggers]
+crons = ["* * * * *"]
+
 [vars]
 MARKET_CACHE_TTL_SEC = "30"
 MARKET_BTC_SOURCE = "binance"
@@ -10,3 +14,7 @@ MARKET_SH_INDEX_SECID = "1.000001"
 RLCD_WEATHER_LAT = "31.2304"
 RLCD_WEATHER_LON = "121.4737"
 RLCD_WEATHER_CITY = "SHANGHAI"
+MQTT_HOST = "your-node.your-tailnet.ts.net"
+MQTT_PORT = "443"
+MQTT_TLS = "1"
+MQTT_TOPIC = "rlcd/market/report"

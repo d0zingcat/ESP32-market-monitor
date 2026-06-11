@@ -1,0 +1,11 @@
+[project]
+name = "rlcd-wake-agent"
+version = "0.1.0"
+description = "LAN wake agent: MQTT trigger → scan subnet → wake Mac/Apple hosts"
+requires-python = ">=3.10"
+dependencies = [
+    "paho-mqtt>=2.0",
+]
+
+[tool.uv]
+package = false
