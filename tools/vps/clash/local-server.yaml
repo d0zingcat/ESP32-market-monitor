@@ -1,0 +1,8 @@
+# VPS 专用覆写：mihomo 仅做出站代理，不启用 TUN 全局劫持。
+# 订阅/面板更新 config.yaml 后执行：
+#   sudo /opt/clash/apply-server-overlay.py && sudo systemctl restart clash
+#
+# clash 每次启动也会自动执行 apply（见 systemd drop-in）。
+
+tun:
+  enable: false

@@ -10,7 +10,7 @@ from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import JSONResponse
 
 from schema import MarketReport, Quote, Weather
-from sources.market import fetch_btc, fetch_shanghai
+from sources.market import fetch_btc, fetch_eth, fetch_shanghai, fetch_csi2000, fetch_sp500, fetch_ndx
 from sources.weather import fetch_weather
 
 
@@ -25,7 +25,11 @@ def _build_live_report() -> MarketReport:
     return MarketReport(
         updated_at=datetime.now(timezone.utc),
         btc=fetch_btc(),
+        eth=fetch_eth(),
         shanghai=fetch_shanghai(),
+        csi2000=fetch_csi2000(),
+        sp500=fetch_sp500(),
+        ndx=fetch_ndx(),
         weather=fetch_weather(),
     )
 
@@ -91,20 +95,32 @@ def _mock_report() -> MarketReport:
             source="mock",
             market_open=True,
         ),
+        eth=Quote(
+            symbol="ETHUSDT", name="Ethereum", price=3812.5, change=42.1,
+            change_percent=1.12, open=3770.4, high=3850.0, low=3740.2,
+            volume=320000.0, turnover=1_220_000_000, currency="USDT",
+            source="mock", market_open=True,
+        ),
         shanghai=Quote(
-            symbol="000001",
-            name="上证指数",
-            price=3134.26,
-            change=-8.84,
-            change_percent=-0.28,
-            open=3140.12,
-            high=3155.40,
-            low=3125.02,
-            volume=242_000_000,
-            turnover=338_000_000_000,
-            currency="CNY",
-            source="mock",
-            market_open=True,
+            symbol="000001", name="上证指数", price=3134.26, change=-8.84,
+            change_percent=-0.28, open=3140.12, high=3155.40, low=3125.02,
+            volume=242_000_000, turnover=338_000_000_000, currency="CNY",
+            source="mock", market_open=True,
+        ),
+        csi2000=Quote(
+            symbol="932000", name="CSI 2000", price=3462.0, change=-5.2,
+            change_percent=-0.15, open=3455.0, high=3480.0, low=3430.0,
+            currency="CNY", source="mock", market_open=True,
+        ),
+        sp500=Quote(
+            symbol="^GSPC", name="S&P 500", price=5320.5, change=12.3,
+            change_percent=0.23, open=5310.0, high=5335.0, low=5300.0,
+            currency="USD", source="mock", market_open=False,
+        ),
+        ndx=Quote(
+            symbol="^NDX", name="NDX 100", price=18750.0, change=-30.0,
+            change_percent=-0.16, open=18780.0, high=18820.0, low=18700.0,
+            currency="USD", source="mock", market_open=False,
         ),
         weather=Weather(temp_c=26.3, code=2, condition="Partly", icon="partly", city="SHANGHAI"),
     )

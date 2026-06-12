@@ -21,17 +21,24 @@ Waveshare ESP32-S3-RLCD-4.2 行情桌面屏：实时显示 BTC/USDT、上证指�
 
 ## 架构
 
+固件支持两种数据源，通过 `secrets.h` 中 `RLCD_DATA_MODE` 切换：
+
+| 模式 | 值 | 适用场景 |
+|------|-----|---------|
+| **MQTT（国内推荐）** | `"mqtt"` | Cloudflare Worker Cron 推送 + VPS Broker，设备订阅 |
+| **HTTP** | `"http"` | Cloudflare Worker / 本地 bridge，设备轮询 |
+
 ```
-Cloudflare Worker / Python bridge      ESP32-S3-RLCD-4.2
-────────────────────────────────       ─────────────────
-Binance → BTC/USDT 行情        ──┐
-  └─ OKX fallback                 │    每 30 秒 GET /api/market
-东方财富 → 上证指数              ──┼──► HTTPS/HTTP JSON
-  └─ 新浪行情 fallback             │    SHTC3 室内温湿度
-open-meteo → 上海天气           ──┘    NTP 时间 (CST-8)
+MQTT 模式（国内生产推荐）          HTTP 模式（开发/备选）
+─────────────────────────          ─────────────────────
+CF Worker Cron (每分钟)            bridge / CF Worker
+  ↓ TCP publish                       ↓ GET /api/market
+自建 Mosquitto (VPS)            ──►  ESP32-S3-RLCD-4.2
+  topic: rlcd/market/report           HTTP 轮询 或 MQTT 订阅
+                                      SHTC3 温湿度 + NTP 时间
 ```
 
-推荐部署方式是 Cloudflare Worker：ESP32 直接访问 `https://rlcd-market-monitor.d0zingcat.workers.dev/api/market`，不需要家里常开电脑。Python bridge 仍保留，方便本地开发、离线调试或局域网部署。
+HTTP 备选：Cloudflare Worker 或本地 Python bridge，方便 mock 调试和离线开发。
 
 ---
 
@@ -43,16 +50,19 @@ market-monitor-RLCD/
 │   ├── src/worker.js           # Worker 主程序
 │   ├── wrangler.toml           # Worker 配置
 │   └── package.json
-├── bridge/                    # Python 行情聚合服务
+├── bridge/                    # Python 行情聚合服务（HTTP 模式）
 │   ├── bridge.py              # FastAPI 主程序 + 后台刷新缓存
 │   ├── schema.py              # Pydantic 数据模型
 │   ├── sources/
 │   │   ├── market.py          # BTC (Binance/OKX) + 上证指数 (东方财富/新浪)
 │   │   └── weather.py         # open-meteo 天气 (无需 API key)
 │   └── pyproject.toml
+├── publisher/                 # 本地 MQTT publisher（开发/调试，生产用 CF Worker）
+│   ├── publish.py             # 复用 bridge 数据源，推送到 Broker
+│   └── pyproject.toml
 ├── firmware/                  # ESP-IDF v5 + LVGL v9 固件
 │   ├── main/
-│   │   ├── main.cpp           # 入口：WiFi、NTP、HTTP 轮询主循环
+│   │   ├── main.cpp           # 入口：WiFi、NTP、数据源任务
 │   │   ├── secrets.h.example  # → 复制为 secrets.h 并填写配置
 │   │   └── user_config.h      # 硬件引脚定义
 │   ├── components/
@@ -60,8 +70,10 @@ market-monitor-RLCD/
 │   │   ├── net_app/           # WiFi STA + NTP (CST-8)
 │   │   ├── sensor/            # SHTC3 温湿度
 │   │   ├── ui_app/            # LVGL 行情 UI + 字体 + 图标
-│   │   ├── usage_client/      # HTTP 轮询 + JSON 解析
-│   │   └── user_app/          # 业务逻辑：解析 market JSON，驱动 UI
+│   │   ├── market_parse/      # JSON → market_report_t（HTTP/MQTT 共用）
+│   │   ├── usage_client/      # HTTP 传输层
+│   │   ├── market_mqtt/       # MQTT 订阅传输层
+│   │   └── user_app/          # 业务逻辑：按模式启动 HTTP 或 MQTT
 │   ├── sdkconfig.defaults     # ESP32-S3 / PSRAM / Flash 配置
 │   └── partitions.csv
 └── README.md
@@ -69,7 +81,59 @@ market-monitor-RLCD/
 
 ---
 
-## 一、部署 Cloudflare Worker（推荐）
+## 一、MQTT 部署（国内生产推荐）
+
+VPS 只跑 **Mosquitto Broker**；行情由 **Cloudflare Worker Cron** 拉取并 TCP 发布到 Broker（无需在 VPS 上跑 `publisher.py`）。
+
+### 1.1 启动 Broker（VPS Docker bridge 模式）
+
+```bash
+# 见 ~/mosquitto/docker-compose.yml 或 tools/vps/mosquitto/docker-compose.yml
+# ports: 1883:1883（mihomo 关 TUN 后 bridge 模式外网 MQTT 正常）
+cd ~/mosquitto && docker compose up -d
+```
+
+建议配置 ACL：发布账号只能 publish，设备账号只能 subscribe `rlcd/market/report`。
+
+### 1.2 部署 Cloudflare Worker（MQTT publisher）
+
+```bash
+cd cloudflare-worker
+npm install
+npx wrangler secret put MQTT_USER    # 发布账号
+npx wrangler secret put MQTT_PASS
+npm run deploy
+```
+
+`wrangler.toml` 已配置 Cron `* * * * *`。Broker 地址在 `.env`，部署用 `tools/deploy_worker.sh`。也可手动触发：
+
+```bash
+curl -X POST https://rlcd-market-monitor.<account>.workers.dev/api/publish \
+  -H "X-RLCD-Token: $MARKET_AUTH_TOKEN"
+```
+
+验证：
+
+```bash
+mosquitto_sub -h your-vps -u rlcd-device -P '...' -t rlcd/market/report -C 1 | python3 -m json.tool
+```
+
+本地调试 publisher 见 `publisher/README.md`。
+
+### 1.3 固件配置
+
+配置在仓库根目录 **`.env`**（从 `.env.example` 复制，已 gitignore）。`idf.py build` 前会自动运行 `tools/gen_secrets.py` 生成 `firmware/main/secrets.h`：
+
+```bash
+cp .env.example .env   # 填写 WiFi、MQTT URI、唤醒目标 IP 等
+cd firmware && idf.py build flash
+```
+
+编译烧录后，串口应出现 `market_mqtt: connected, subscribe rlcd/market/report`。
+
+---
+
+## 二、部署 Cloudflare Worker（HTTP 备选）
 
 ```bash
 cd market-monitor-RLCD/cloudflare-worker
@@ -108,7 +172,7 @@ npx wrangler secret put MARKET_AUTH_TOKEN
 #define RLCD_BRIDGE_TOKEN "<same-token>"
 ```
 
-## 二、本地 Python Bridge（备用）
+## 三、本地 Python Bridge（HTTP 开发/mock）
 
 ### 前置条件
 
@@ -169,7 +233,7 @@ curl 'http://localhost:7777/healthz'
 
 ---
 
-## 三、编译固件
+## 四、编译固件
 
 ### 2.1 安装 ESP-IDF（首次，约 2–3 GB）
 
@@ -208,9 +272,20 @@ cp main/secrets.h.example main/secrets.h
 ```c
 #define RLCD_WIFI_SSID     "你的WiFi名称"      // 仅支持 2.4 GHz
 #define RLCD_WIFI_PASSWORD "你的WiFi密码"
-#define RLCD_BRIDGE_URL    "http://192.168.x.x:7777/api/market"  // bridge 所在电脑的局域网 IP
-#define RLCD_BRIDGE_TOKEN  ""                   // 与 MARKET_AUTH_TOKEN 一致，不鉴权留空
-#define RLCD_POLL_SEC      30                   // 轮询间隔（秒）
+
+// 数据源："http" 或 "mqtt"
+#define RLCD_DATA_MODE     "http"
+
+// HTTP 模式
+#define RLCD_BRIDGE_URL    "http://192.168.x.x:7777/api/market"
+#define RLCD_BRIDGE_TOKEN  ""
+#define RLCD_POLL_SEC      30
+
+// MQTT 模式（见上文「一、MQTT 部署」）
+#define RLCD_MQTT_URI      "mqtt://your-vps:1883"
+#define RLCD_MQTT_USER     "rlcd-device"
+#define RLCD_MQTT_PASS     ""
+#define RLCD_MQTT_TOPIC    "rlcd/market/report"
 ```
 
 查看本机局域网 IP（macOS）：
@@ -236,7 +311,7 @@ rlcd_dashboard.bin binary size 0x140910 bytes. Smallest app partition is 0x80000
 
 ---
 
-## 四、烧录固件
+## 五、烧录固件
 
 ### 连接设备
 
@@ -272,15 +347,15 @@ idf.py -p /dev/cu.usbmodem101 monitor
 日志输出示例：
 
 ```
-I (1234) wifi: connected to Serena
-I (2345) net_app: got IP 192.168.31.101
-I (3456) usage_client: GET http://192.168.31.121:7777/api/market -> 200
+I (1234) wifi: connected to YourSSID
+I (2345) net_app: got IP 192.168.1.101
+I (3456) usage_client: GET http://192.168.1.121:7777/api/market -> 200
 I (3500) ui_app: BTC 108432.5  SH 3134.26
 ```
 
 ---
 
-## 四、快捷脚本（macOS）
+## 六、快捷脚本（macOS）
 
 每次开发时，可以把以下内容保存为脚本直接复用：
 
@@ -302,7 +377,7 @@ idf.py -p /dev/cu.usbmodem101 flash
 
 ---
 
-## 五、完整工作流
+## 七、完整工作流
 
 ```
 1. 启动 bridge
@@ -322,7 +397,7 @@ idf.py -p /dev/cu.usbmodem101 flash
 
 ---
 
-## 六、调试技巧
+## 八、调试技巧
 
 ### 先用 mock 模式验证 UI
 
@@ -352,7 +427,7 @@ idf.py -p /dev/cu.usbmodem101 monitor
 
 ---
 
-## 七、数据源说明
+## 九、数据源说明
 
 | 数据 | 主源 | Fallback | 鉴权 |
 |------|------|----------|------|
