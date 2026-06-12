@@ -137,7 +137,21 @@ function withTimeout(promise, ms, label) {
   ]);
 }
 
-export async function mqttPublish({ host, port, user, pass, topic, payload, tls = false }) {
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableMqttError(error) {
+  const msg = String(error?.message || error);
+  return (
+    msg.includes("timeout") ||
+    msg.includes("connection closed") ||
+    msg.includes("truncated read") ||
+    msg.includes("read timeout")
+  );
+}
+
+async function mqttPublishOnce({ host, port, user, pass, topic, payload, tls, connectTimeoutMs, ioTimeoutMs }) {
   const { connect } = await import("cloudflare:sockets");
   const portNum = Number(port);
   const useTls = tls || portNum === 443 || portNum === 8883;
@@ -145,7 +159,7 @@ export async function mqttPublish({ host, port, user, pass, topic, payload, tls 
     { hostname: host, port: portNum },
     { secureTransport: useTls ? "on" : "off" },
   );
-  await withTimeout(socket.opened, 10000, "mqtt connect");
+  await withTimeout(socket.opened, connectTimeoutMs, "mqtt connect");
 
   const writer = socket.writable.getWriter();
   const reader = new ByteReader(socket.readable.getReader());
@@ -154,7 +168,7 @@ export async function mqttPublish({ host, port, user, pass, topic, payload, tls 
     const clientId = `cf-${Date.now().toString(36)}`;
     await writer.write(encodeConnect(clientId, user, pass));
 
-    const connAck = await reader.readPacket(5000);
+    const connAck = await reader.readPacket(ioTimeoutMs);
     if (connAck[0] !== 0x20 || connAck[2] !== 0x00) {
       throw new Error(`mqtt CONNACK rejected (code ${connAck[2] ?? "?"})`);
     }
@@ -169,4 +183,43 @@ export async function mqttPublish({ host, port, user, pass, topic, payload, tls 
     } catch (_) {}
     socket.close();
   }
+}
+
+export async function mqttPublish({
+  host,
+  port,
+  user,
+  pass,
+  topic,
+  payload,
+  tls = false,
+  connectTimeoutMs = 25000,
+  ioTimeoutMs = 8000,
+  retries = 2,
+}) {
+  let lastError;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      await mqttPublishOnce({
+        host,
+        port,
+        user,
+        pass,
+        topic,
+        payload,
+        tls,
+        connectTimeoutMs,
+        ioTimeoutMs,
+      });
+      return;
+    } catch (error) {
+      lastError = error;
+      if (attempt < retries && isRetryableMqttError(error)) {
+        await sleep(500 * (attempt + 1));
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw lastError;
 }

@@ -27,6 +27,7 @@ managed_components/
 Thumbs.db
 
 # Local config
+.env
 bridge/.env
 firmware/main/secrets.h
 tools/vps/mosquitto/config/passwd

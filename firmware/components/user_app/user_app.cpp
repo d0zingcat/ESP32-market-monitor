@@ -35,6 +35,7 @@ static void apply_report(const market_report_t *rep)
     s_last_report = *rep;
     s_have_report = true;
     ui_app_set_page(s_page, &s_last_report);
+    ui_app_set_weather(&s_last_report);
 }
 
 static void on_mqtt_report(const market_report_t *rep, void *user_data)

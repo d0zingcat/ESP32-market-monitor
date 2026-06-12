@@ -9,6 +9,7 @@ const DEFAULTS = {
   WEATHER_CITY: "SHANGHAI",
   CACHE_TTL_SEC: "30",
   MQTT_TOPIC: "rlcd/market/report",
+  WAKE_MQTT_TOPIC: "rlcd/wake/trigger",
   MQTT_PORT: "443",
 };
 
@@ -39,7 +40,19 @@ export default {
         const result = await publishToMqtt(env, report);
         return json({ ...result, stale: report.stale || false });
       } catch (error) {
-        return json({ error: `${error.name || "Error"}: ${error.message || error}` }, 503);
+        return json(mqttErrorBody(error), 503);
+      }
+    }
+
+    if (url.pathname === "/api/wake" && (request.method === "POST" || request.method === "GET")) {
+      const err = checkAuth(request, env);
+      if (err) return err;
+      try {
+        const body = await parseWakeRequest(request, url, env);
+        const result = await publishWakeToMqtt(env, body);
+        return json(result);
+      } catch (error) {
+        return json(mqttErrorBody(error), 503);
       }
     }
 
@@ -94,6 +107,16 @@ function checkAuth(request, env) {
     return json({ error: "invalid or missing token" }, 401);
   }
   return null;
+}
+
+function mqttErrorBody(error) {
+  const message = `${error.name || "Error"}: ${error.message || error}`;
+  const hint =
+    String(error?.message || "").includes("mqtt connect timeout") ||
+    String(error?.message || "").includes("connection closed")
+      ? "Check Tailscale Funnel on VPS: sudo tailscale funnel status; restart with sudo tailscale funnel --bg --yes --tls-terminated-tcp=443 tcp://127.0.0.1:1883"
+      : undefined;
+  return hint ? { error: message, hint } : { error: message };
 }
 
 function quote(symbol, name, price, currency, source, marketOpen = true) {
@@ -156,11 +179,10 @@ async function buildFullReport(env, source) {
   return report;
 }
 
-async function publishToMqtt(env, report) {
+function mqttConnection(env) {
   const host = env.MQTT_HOST;
   const user = env.MQTT_USER;
   const pass = env.MQTT_PASS;
-  const topic = env.MQTT_TOPIC || DEFAULTS.MQTT_TOPIC;
   const port = env.MQTT_PORT || DEFAULTS.MQTT_PORT;
   const portNum = Number(port);
   const tls =
@@ -173,13 +195,21 @@ async function publishToMqtt(env, report) {
     return { ok: false, skipped: true, reason: "MQTT_HOST/USER/PASS not configured" };
   }
 
+  return { ok: true, host, user, pass, port, tls };
+}
+
+async function publishToMqtt(env, report) {
+  const conn = mqttConnection(env);
+  if (!conn.ok) return conn;
+
+  const topic = env.MQTT_TOPIC || DEFAULTS.MQTT_TOPIC;
   await mqttPublish({
-    host,
-    port,
-    user,
-    pass,
+    host: conn.host,
+    port: conn.port,
+    user: conn.user,
+    pass: conn.pass,
     topic,
-    tls,
+    tls: conn.tls,
     payload: JSON.stringify(report),
   });
 
@@ -190,6 +220,51 @@ async function publishToMqtt(env, report) {
     sh: report.shanghai.price,
     stale: Boolean(report.stale),
   };
+}
+
+async function parseWakeRequest(request, url, env) {
+  const body = {};
+  if (request.method === "POST") {
+    const ct = request.headers.get("content-type") || "";
+    if (ct.includes("application/json")) {
+      const raw = await request.json();
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        Object.assign(body, raw);
+      }
+    }
+  } else {
+    const target = url.searchParams.get("target") || url.searchParams.get("ip");
+    if (target) body.target = target;
+    const wakeAll = url.searchParams.get("wake_all");
+    if (wakeAll === "1" || wakeAll === "true" || wakeAll === "yes") {
+      body.wake_all = true;
+    }
+  }
+
+  const defaultTarget = env.WAKE_DEFAULT_TARGET || env.RLCD_WAKE_DEFAULT_TARGET || "";
+  if (!body.target && !body.ip && defaultTarget) {
+    body.target = defaultTarget;
+  }
+  return body;
+}
+
+async function publishWakeToMqtt(env, body) {
+  const conn = mqttConnection(env);
+  if (!conn.ok) return conn;
+
+  const topic = env.WAKE_MQTT_TOPIC || DEFAULTS.WAKE_MQTT_TOPIC;
+  const payload = Object.keys(body).length ? JSON.stringify(body) : "";
+  await mqttPublish({
+    host: conn.host,
+    port: conn.port,
+    user: conn.user,
+    pass: conn.pass,
+    topic,
+    tls: conn.tls,
+    payload,
+  });
+
+  return { ok: true, topic, payload: body };
 }
 
 function mockReport() {
@@ -437,10 +512,26 @@ async function fetchEthOkx() {
 }
 
 async function fetchCsi2000() {
+  try {
+    return await fetchCsi2000Eastmoney();
+  } catch (_) {
+    return await fetchCsi2000Sina();
+  }
+}
+
+async function fetchCsi2000Eastmoney() {
   const url =
     "https://push2.eastmoney.com/api/qt/ulist.np/get" +
     "?fltt=2&invt=2&secids=2.932000&fields=f2,f3,f4,f12,f14,f15,f16,f17,f18";
-  const d = await getJson(url);
+  const response = await fetch(url, {
+    headers: {
+      "User-Agent": "Mozilla/5.0 rlcd-market-monitor/0.1",
+      Referer: "https://quote.eastmoney.com/",
+    },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!response.ok) throw new Error(`eastmoney ${response.status}`);
+  const d = await response.json();
   const row = d.data.diff[0];
   return {
     symbol: "932000",
@@ -457,6 +548,44 @@ async function fetchCsi2000() {
   };
 }
 
+async function fetchCsi2000Sina() {
+  const response = await fetch("https://hq.sinajs.cn/list=si932000", {
+    headers: {
+      Referer: "https://finance.sina.com.cn",
+      "User-Agent": "Mozilla/5.0 rlcd-market-monitor/0.1",
+    },
+  });
+  if (!response.ok) throw new Error(`sina ${response.status}`);
+  const buffer = await response.arrayBuffer();
+  const text = decodeGbk(buffer);
+  const payload = text.split('"')[1] || "";
+  const parts = payload.split(",");
+  const open = asNumber(parts[1]);
+  const prevClose = asNumber(parts[2]);
+  const price = Number(parts[3] || 0);
+  const high = asNumber(parts[4]);
+  const low = asNumber(parts[5]);
+  const volume = asNumber(parts[8]);
+  const turnover = asNumber(parts[9]);
+  const change = prevClose != null ? price - prevClose : null;
+  const pct = prevClose != null && change != null ? (change / prevClose) * 100 : null;
+  return {
+    symbol: "932000",
+    name: "CSI 2000",
+    price,
+    change,
+    change_percent: pct,
+    open,
+    high,
+    low,
+    volume,
+    turnover,
+    currency: "CNY",
+    source: "sina",
+    market_open: isCnMarketOpen(),
+  };
+}
+
 async function fetchUsQuote(symbol, name) {
   const encoded = encodeURIComponent(symbol);
   const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encoded}?interval=1d&range=5d`;
@@ -465,12 +594,19 @@ async function fetchUsQuote(symbol, name) {
   const meta = result.meta;
   const q = result.indicators.quote[0];
   const price = Number(meta.regularMarketPrice || 0);
-  const prevClose = Number(meta.chartPreviousClose || 0);
+  let prevClose = asNumber(meta.previousClose);
+  if (prevClose == null) {
+    const closes = (q.close || []).filter((c) => c != null);
+    if (closes.length >= 2) prevClose = closes[closes.length - 2];
+  }
   const high = asNumber(meta.regularMarketDayHigh);
   const low = asNumber(meta.regularMarketDayLow);
   const openPrice = q.open?.length ? q.open[q.open.length - 1] : null;
-  const change = prevClose ? price - prevClose : null;
-  const pct = prevClose && change != null ? (change / prevClose) * 100 : null;
+  const change =
+    asNumber(meta.regularMarketChange) ?? (prevClose != null ? price - prevClose : null);
+  const pct =
+    asNumber(meta.regularMarketChangePercent) ??
+    (prevClose != null && change != null ? (change / prevClose) * 100 : null);
   return {
     symbol,
     name,

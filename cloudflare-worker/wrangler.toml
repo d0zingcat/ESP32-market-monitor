@@ -14,7 +14,4 @@ MARKET_SH_INDEX_SECID = "1.000001"
 RLCD_WEATHER_LAT = "31.2304"
 RLCD_WEATHER_LON = "121.4737"
 RLCD_WEATHER_CITY = "SHANGHAI"
-MQTT_HOST = "your-node.your-tailnet.ts.net"
-MQTT_PORT = "443"
-MQTT_TLS = "1"
-MQTT_TOPIC = "rlcd/market/report"
+# MQTT_HOST / MQTT_PORT / MQTT_TLS / MQTT_TOPIC — set via repo-root .env + tools/deploy_worker.sh

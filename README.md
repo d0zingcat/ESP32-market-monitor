@@ -105,7 +105,7 @@ npx wrangler secret put MQTT_PASS
 npm run deploy
 ```
 
-`wrangler.toml` 已配置 Cron `* * * * *`（Cloudflare 最小 1 分钟）及 `MQTT_HOST` / `MQTT_TOPIC`。也可手动触发：
+`wrangler.toml` 已配置 Cron `* * * * *`。Broker 地址在 `.env`，部署用 `tools/deploy_worker.sh`。也可手动触发：
 
 ```bash
 curl -X POST https://rlcd-market-monitor.<account>.workers.dev/api/publish \
@@ -122,14 +122,11 @@ mosquitto_sub -h your-vps -u rlcd-device -P '...' -t rlcd/market/report -C 1 | p
 
 ### 1.3 固件配置
 
-`firmware/main/secrets.h`：
+配置在仓库根目录 **`.env`**（从 `.env.example` 复制，已 gitignore）。`idf.py build` 前会自动运行 `tools/gen_secrets.py` 生成 `firmware/main/secrets.h`：
 
-```c
-#define RLCD_DATA_MODE  "mqtt"
-#define RLCD_MQTT_URI   "mqtt://your-vps:1883"   // 生产用 mqtts://...:8883
-#define RLCD_MQTT_USER  "rlcd-device"
-#define RLCD_MQTT_PASS  "..."
-#define RLCD_MQTT_TOPIC "rlcd/market/report"
+```bash
+cp .env.example .env   # 填写 WiFi、MQTT URI、唤醒目标 IP 等
+cd firmware && idf.py build flash
 ```
 
 编译烧录后，串口应出现 `market_mqtt: connected, subscribe rlcd/market/report`。

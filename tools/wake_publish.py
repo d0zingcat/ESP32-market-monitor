@@ -12,7 +12,10 @@ import paho.mqtt.client as mqtt
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bridge"))
+from env_loader import load_dotenv
 from mqtt_uri import parse_broker_uri
+
+load_dotenv()
 
 BROKER = os.environ.get("MQTT_BROKER", "mqtts://your-node.your-tailnet.ts.net:443")
 USER = os.environ.get("MQTT_USER") or None

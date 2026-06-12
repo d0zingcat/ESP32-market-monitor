@@ -15,7 +15,10 @@ import paho.mqtt.client as mqtt
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bridge"))
 
+from env_loader import load_dotenv
 from mqtt_uri import parse_broker_uri
+
+load_dotenv()
 from schema import MarketReport, Quote, Weather
 from sources.market import fetch_btc, fetch_eth, fetch_shanghai, fetch_csi2000, fetch_sp500, fetch_ndx
 from sources.weather import fetch_weather
